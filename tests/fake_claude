@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Stand-in for the `claude` CLI in tests. Never talks to Anthropic.
+
+FAKE_CLAUDE_MODE: ok (default) prints "EN: <stdin>", fail exits 1 with an
+error on stderr, empty prints nothing, hang starts a child process and sleeps.
+FAKE_CLAUDE_RECORD: if set, argv/stdin/cwd are written there as JSON.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def record(data):
+    path = os.environ.get("FAKE_CLAUDE_RECORD")
+    if path:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+
+
+def main():
+    if sys.argv[1:] == ["--version"]:
+        print("0.0.0 (fake claude)")
+        return 0
+    stdin = sys.stdin.buffer.read().decode("utf-8")
+    data = {"argv": sys.argv[1:], "stdin": stdin, "cwd": os.getcwd(),
+            "provider_env": sorted(k for k in os.environ if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_")))}
+    mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
+    if mode == "hang":
+        child = subprocess.Popen(["sleep", "600"])
+        data["child_pid"] = child.pid
+        record(data)
+        time.sleep(600)
+        return 0
+    record(data)
+    if mode == "fail":
+        print("Error: fake failure (not logged in)", file=sys.stderr)
+        return 1
+    if mode == "empty":
+        return 0
+    text = stdin.strip()
+    if text.startswith("<transcript>") and text.endswith("</transcript>"):
+        text = text[len("<transcript>"):-len("</transcript>")].strip()
+    sys.stdout.buffer.write(("EN: " + text + "\n").encode("utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
