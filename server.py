@@ -19,6 +19,7 @@ import logging
 import logging.handlers
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
@@ -228,6 +229,18 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
+# Code spans (```fenced``` or `inline`) are kept as they are.
+CODE_SPAN = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
+TIGHT_EM_DASH = re.compile(r"(?<=\S)[ \t]*—[ \t]*(?=\S)")
+
+
+def space_em_dashes(text: str) -> str:
+    """Haiku writes "old—it"; in a terminal that reads as one hyphenated word, so make it "old — it"."""
+    parts = CODE_SPAN.split(text)
+    parts[::2] = [TIGHT_EM_DASH.sub(" — ", part) for part in parts[::2]]
+    return "".join(parts)
+
+
 def run_claude(cfg: Config, transcript: str) -> ClaudeResult:
     """Run `claude -p` with prompt.md as system prompt and the transcript on stdin."""
     start = time.monotonic()
@@ -266,7 +279,7 @@ def run_claude(cfg: Config, transcript: str) -> ClaudeResult:
     stdout, stderr = _decode(out), _decode(err)
     if proc.returncode != 0:
         return finish("error", argv, exit_code=proc.returncode, stdout=stdout, stderr=stderr)
-    text = stdout.strip()
+    text = space_em_dashes(stdout.strip())
     if not text:
         return finish("empty_output", argv, exit_code=0, stdout=stdout, stderr=stderr)
     return finish("ok", argv, text=text, exit_code=0, stdout=stdout, stderr=stderr)

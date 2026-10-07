@@ -10,6 +10,26 @@ import server
 from helpers import PROMPT_TEXT, make_config, read_record
 
 
+class SpaceEmDashesTest(unittest.TestCase):
+    def test_tight_em_dash_gets_spaces(self):
+        self.assertEqual(server.space_em_dashes("Check if the gradle version is normal—it seems old."),
+                         "Check if the gradle version is normal — it seems old.")
+        self.assertEqual(server.space_em_dashes("access it—ideally through links—so that"),
+                         "access it — ideally through links — so that")
+
+    def test_half_spaced_em_dash_is_evened_out(self):
+        self.assertEqual(server.space_em_dashes("old —it"), "old — it")
+
+    def test_leaves_hyphens_en_dashes_and_line_starts_alone(self):
+        text = "Use a well-known 2–3 s timeout:\n— first item\n- second item"
+        self.assertEqual(server.space_em_dashes(text), text)
+
+    def test_leaves_code_spans_alone(self):
+        text = "Run `echo a—b` and then\n```\nx—y\n```\nnow—later"
+        self.assertEqual(server.space_em_dashes(text),
+                         "Run `echo a—b` and then\n```\nx—y\n```\nnow — later")
+
+
 class RunClaudeTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -33,6 +53,11 @@ class RunClaudeTest(unittest.TestCase):
                          ["-p", "--model", "haiku", "--system-prompt", PROMPT_TEXT] + server.CLAUDE_FLAGS)
         self.assertNotIn("--bare", record["argv"])
         self.assertEqual(Path(record["cwd"]).resolve(), cfg.work_dir.resolve())
+
+    def test_ok_text_has_spaced_em_dashes(self):
+        _, result = self.run_fake("old—new")
+        self.assertEqual(result.text, "EN: old — new")
+        self.assertEqual(result.stdout, "EN: old—new\n")  # the log keeps what claude really wrote
 
     def test_extended_thinking_is_disabled(self):
         # Thinking made Haiku spend 500-1100 hidden tokens (6-30 s) on a 40-token rewrite.
