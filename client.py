@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helper for the voice-to-claude shell scripts: ping the server, send samples, check claude."""
+"""Helper for the voice-to-claude shell scripts: ping the server, send samples, check the API."""
 from __future__ import annotations
 
 import argparse
@@ -63,14 +63,15 @@ def cmd_send(cfg: server.Config, args) -> int:
     return status
 
 
-def cmd_check_claude(cfg: server.Config, args) -> int:
-    result = server.run_claude(cfg, args.text)
+def cmd_check_api(cfg: server.Config, args) -> int:
+    result = server.call_api(cfg, args.text)
     if result.outcome == "ok":
-        print(f"claude OK ({result.duration_ms} ms): {result.text}")
+        print(f"API OK ({result.duration_ms} ms): {result.text}")
         return 0
-    print(f"claude check FAILED: {result.outcome} (exit code {result.exit_code})", file=sys.stderr)
-    print(result.stderr.strip(), file=sys.stderr)
-    return 1
+    print(f"API check FAILED: {result.outcome}", file=sys.stderr)
+    if result.error:
+        print(result.error["message"], file=sys.stderr)
+    return {"auth": 3, "no_key": 4}.get(result.outcome, 1)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -79,7 +80,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     commands.add_parser("ping", help="check that the server answers")
     send_parser = commands.add_parser("send", help="send transcript files through the server")
     send_parser.add_argument("files", nargs="+")
-    check_parser = commands.add_parser("check-claude", help="run claude directly with prompt.md")
+    check_parser = commands.add_parser("check-api", help="call the Claude API directly with prompt.md")
     check_parser.add_argument("--text", default="Привіт, це перевірка зв'язку. Скажи просто, що все працює.")
     args = parser.parse_args(argv)
     try:
@@ -87,7 +88,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except ValueError as err:
         print(f"{server.APP}: invalid configuration: {err}", file=sys.stderr)
         return 2
-    handlers = {"ping": cmd_ping, "send": cmd_send, "check-claude": cmd_check_claude}
+    handlers = {"ping": cmd_ping, "send": cmd_send, "check-api": cmd_check_api}
     return handlers[args.command](cfg, args)
 
 

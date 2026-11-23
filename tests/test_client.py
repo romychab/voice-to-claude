@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fake_api import FakeApi
 from helpers import REPO, RunningServer, fake_env, free_port
 
 
@@ -20,7 +21,7 @@ class ClientTest(unittest.TestCase):
                               env=env, capture_output=True, text=True, timeout=60)
 
     def test_ping(self):
-        with RunningServer(self.tmp) as srv:
+        with FakeApi() as fake, RunningServer(self.tmp, api=fake) as srv:
             up = self.client(srv.env, "ping")
         self.assertEqual(up.returncode, 0, up.stderr)
         self.assertIn(": answering", up.stdout)
@@ -29,14 +30,15 @@ class ClientTest(unittest.TestCase):
         self.assertIn("NOT answering", down.stdout)
 
     def test_send_prints_result(self):
-        with RunningServer(self.tmp) as srv:
+        with FakeApi() as fake, RunningServer(self.tmp, api=fake) as srv:
             out = self.client(srv.env, "send", str(self.sample))
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn(f"== {self.sample}", out.stdout)
         self.assertIn("EN: привіт", out.stdout)
 
     def test_send_reports_fallback(self):
-        with RunningServer(self.tmp, FAKE_CLAUDE_MODE="fail") as srv:
+        with FakeApi() as fake, RunningServer(self.tmp, api=fake) as srv:
+            fake.mode = "auth"
             out = self.client(srv.env, "send", str(self.sample))
         self.assertEqual(out.returncode, 1)
         self.assertIn("fell back", out.stdout)
@@ -46,13 +48,23 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(out.returncode, 1)
         self.assertIn("request failed", out.stdout)
 
-    def test_check_claude(self):
-        ok = self.client(fake_env(self.tmp), "check-claude")
-        self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertIn("claude OK", ok.stdout)
-        bad = self.client(fake_env(self.tmp, FAKE_CLAUDE_MODE="fail"), "check-claude")
-        self.assertEqual(bad.returncode, 1)
-        self.assertIn("not logged in", bad.stderr)
+    def test_check_api(self):
+        with FakeApi() as fake:
+            ok = self.client(fake_env(self.tmp, api_url=fake.url), "check-api")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("API OK", ok.stdout)
+            fake.mode = "auth"
+            auth = self.client(fake_env(self.tmp, api_url=fake.url), "check-api")
+            self.assertEqual(auth.returncode, 3)
+            fake.mode = "overloaded"
+            busy = self.client(fake_env(self.tmp, api_url=fake.url), "check-api")
+            self.assertEqual(busy.returncode, 1)
+            self.assertIn("API check FAILED: overloaded", busy.stderr)
+        no_key_dir = self.tmp / "nokey"
+        no_key_dir.mkdir()
+        no_key = self.client(fake_env(no_key_dir, key=None), "check-api")
+        self.assertEqual(no_key.returncode, 4)
+        self.assertIn("API check FAILED: no_key", no_key.stderr)
 
 
 if __name__ == "__main__":

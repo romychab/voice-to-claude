@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Shows whether voice-to-claude is running and runs a live test through the real claude.
+# Shows whether voice-to-claude is set up and running, then runs a live test through the
+# real Claude API (one small request on your API credit).
 # --samples sends every file in samples/ instead of just the first one.
 set -euo pipefail
 VTC_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,6 +36,20 @@ case "$os" in
     ;;
 esac
 
+echo "== Setup"
+if [ "$VTC_VENV_OK" = 1 ]; then
+  echo "Python environment: $VTC_VENV"
+else
+  echo "Python environment missing or broken: run ./install.sh"
+  fail=1
+fi
+if [ -s "$VTC_API_KEY_FILE" ]; then
+  echo "key file: present ($VTC_API_KEY_FILE)"
+else
+  echo "key file: MISSING ($VTC_API_KEY_FILE)"
+  fail=1
+fi
+
 echo "== Server"
 if ! "$PY" "$VTC_REPO/client.py" ping; then
   fail=1
@@ -49,7 +64,7 @@ else
 fi
 
 if [ "$fail" = 0 ]; then
-  echo "== Live test (real claude, uses your subscription)"
+  echo "== Live test (real Claude API, uses your API credit)"
   if [ "$samples" = 1 ]; then
     "$PY" "$VTC_REPO/client.py" send "$VTC_REPO"/samples/*.txt || fail=1
   else

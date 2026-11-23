@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""voice-to-claude: local OpenAI-compatible provider for Handy.
+"""voice-to-claude: local OpenAI-compatible provider for Handy that rewrites dictation with the Claude API.
 
-Handy posts each dictated transcript here; the transcript is run through
-`claude -p` (the user's Claude subscription) with prompt.md as the system
-prompt, and the cleaned-up English text is returned. On any failure the raw
-transcript is returned, so nothing the user said is lost.
+Handy posts each dictated transcript here; the transcript is sent to the Claude
+Messages API with prompt.md as the system prompt, and the cleaned-up English
+text is returned. On any failure the raw transcript is returned, so nothing the
+user said is lost.
 
-Python 3.8+ standard library only.
+The server itself needs the anthropic package (see requirements.txt); the
+bootstrap commands (--print-config, --get) run on Python 3.8+ without it.
 """
 from __future__ import annotations
 
@@ -21,7 +22,6 @@ import os
 import platform
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -47,12 +47,13 @@ class Config:
     port: int
     model: str
     timeout: float
-    claude_bin: str
     prompt_file: Path
     state_dir: Path
-    work_dir: Path
     log_dir: Path
     log_level: str  # "debug" logs full content, "info" logs only lengths
+    api_key_file: Path
+    api_base_url: str
+    venv_dir: Path
 
     @property
     def log_file(self) -> Path:
@@ -88,15 +89,15 @@ def load_config(env: Mapping[str, str] = os.environ, system: Optional[str] = Non
     return Config(
         host="127.0.0.1",
         port=port,
-        model=env.get("VTC_MODEL") or "haiku",
+        model=env.get("VTC_MODEL") or "claude-haiku-5-5",
         timeout=timeout,
-        # shutil.which keeps symlinks: Claude Code auto-updates by re-pointing them.
-        claude_bin=env.get("VTC_CLAUDE_BIN") or shutil.which("claude", path=env.get("PATH")) or "claude",
         prompt_file=Path(env.get("VTC_PROMPT_FILE") or HERE / "prompt.md"),
         state_dir=state_dir,
-        work_dir=Path(env.get("VTC_WORKDIR") or state_dir / "work"),
         log_dir=Path(env.get("VTC_LOG_DIR") or log_dir),
         log_level=log_level,
+        api_key_file=Path(env.get("VTC_API_KEY_FILE") or state_dir / "api-key"),
+        api_base_url=env.get("VTC_API_BASE_URL") or "https://api.anthropic.com",
+        venv_dir=Path(env.get("VTC_VENV") or state_dir / "venv"),
     )
 
 
@@ -106,13 +107,14 @@ def config_values(cfg: Config) -> List[Tuple[str, str]]:
         ("VTC_PORT", str(cfg.port)),
         ("VTC_MODEL", cfg.model),
         ("VTC_TIMEOUT", str(cfg.timeout)),
-        ("VTC_CLAUDE_BIN", cfg.claude_bin),
         ("VTC_PROMPT_FILE", str(cfg.prompt_file)),
         ("VTC_STATE_DIR", str(cfg.state_dir)),
-        ("VTC_WORKDIR", str(cfg.work_dir)),
         ("VTC_LOG_DIR", str(cfg.log_dir)),
         ("VTC_LOG_FILE", str(cfg.log_file)),
         ("VTC_LOG_LEVEL", cfg.log_level),
+        ("VTC_API_KEY_FILE", str(cfg.api_key_file)),
+        ("VTC_API_BASE_URL", cfg.api_base_url),
+        ("VTC_VENV", str(cfg.venv_dir)),
     ]
 
 
@@ -169,64 +171,124 @@ def redact(cfg: Config, text: Optional[str]) -> Optional[str]:
     return f"<{len(text)} chars>"
 
 
-# --- claude --------------------------------------------------------------------
+# --- claude api --------------------------------------------------------------
 
-# Never add --bare: it ignores OAuth/keychain credentials, so the subscription would not be used.
-# Extended thinking is off: on Haiku it generated 500-1100 hidden tokens (6-30 s) before a
-# ~40-token rewrite; without it a dictation takes ~2.5 s with the same output.
-CLAUDE_FLAGS = ["--tools", "", "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands",
-                "--settings", '{"alwaysThinkingEnabled": false}']
-STDERR_LIMIT = 4000
-# Any of these would make claude bill an API key or a cloud provider instead of the subscription.
-SUBSCRIPTION_OVERRIDES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
-                          "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+# Rewrites are tens to a few hundred tokens; this leaves room for long dictations.
+MAX_TOKENS = 4096
+# Extended thinking is off: it made a ~40-token rewrite 3-10x slower (hundreds of hidden
+# tokens generated first) with the same output.
+THINKING = {"type": "disabled"}
+# One retry for errors that are usually gone a moment later, if the time budget allows it.
+RETRYABLE = ("rate_limited", "overloaded", "connection")
+RETRY_DELAY = 0.5
+MIN_RETRY_BUDGET = 2.0
+SPEND_LIMIT_CODES = ("enforced_spend_limit_reached", "contract_spend_limit_reached")
 
 
-def claude_env() -> dict:
-    return {key: value for key, value in os.environ.items() if key not in SUBSCRIPTION_OVERRIDES}
+def read_api_key(path: Path) -> Optional[str]:
+    """The key file's contents without surrounding whitespace, or None if missing, unreadable or empty."""
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return key or None
+
+
+def sdk_version() -> str:
+    try:
+        import anthropic
+        return anthropic.__version__
+    except Exception as err:  # a broken environment should be reported, not crash the caller
+        return f"unavailable: {err}"
+
+
+def error_outcome(err: BaseException, model: str) -> str:
+    """The fallback reason for an exception raised by the API call, most specific first."""
+    import anthropic
+    if isinstance(err, anthropic.PaymentRequiredError) or (
+            isinstance(err, anthropic.RateLimitError) and err.error_code in SPEND_LIMIT_CODES):
+        return "no_credit"
+    if isinstance(err, anthropic.RateLimitError):
+        return "rate_limited"
+    if isinstance(err, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return "auth"
+    if isinstance(err, anthropic.NotFoundError):
+        return "bad_model"
+    if isinstance(err, anthropic.BadRequestError):
+        message = err.api_message if isinstance(err.api_message, str) else err.message
+        if "model" in message.lower() or model in message:
+            return "bad_model"
+    if isinstance(err, anthropic.InternalServerError):  # 529 overloaded and every other 5xx
+        return "overloaded"
+    if isinstance(err, anthropic.APITimeoutError):  # before its parent, APIConnectionError
+        return "timeout"
+    if isinstance(err, anthropic.APIConnectionError):
+        return "connection"
+    if isinstance(err, anthropic.APIStatusError):
+        return "api_error"
+    return "internal"
+
+
+def error_info(err: BaseException, key: str = "") -> dict:
+    """What the log says about an error; the key is masked in case an error quotes a header."""
+    message = getattr(err, "api_message", None)
+    if not isinstance(message, str):
+        message = str(err)
+    if key:
+        message = message.replace(key, "<api-key>")
+    return {"class": type(err).__name__, "status": getattr(err, "status_code", None), "message": message}
 
 
 @dataclass
-class ClaudeResult:
-    outcome: str  # ok | error | timeout | empty_output | spawn_failed | prompt_unreadable
+class ApiResult:
+    outcome: str  # ok, or one of the fallback reasons
     text: str  # cleaned text; "" unless outcome == "ok"
-    argv: List[str]
-    exit_code: Optional[int]
-    stdout: str
-    stderr: str
+    model: str
+    request_id: Optional[str]
+    stop_reason: Optional[str]
+    usage: Optional[dict]
+    error: Optional[dict]  # class, status, message
+    raw_text: str  # the model's text as it came back
+    attempts: int
     duration_ms: int
     prompt_sha256: str = ""
     prompt_chars: int = 0
 
     def log_fields(self, cfg: Config) -> dict:
-        argv = list(self.argv)
-        if "--system-prompt" in argv:
-            index = argv.index("--system-prompt") + 1
-            argv[index] = f"<prompt.md sha256={self.prompt_sha256[:16]} chars={self.prompt_chars}>"
         return {
             "outcome": self.outcome,
-            "argv": argv,
-            "cwd": str(cfg.work_dir),
-            "exit_code": self.exit_code,
+            "model": self.model,
+            "request_id": self.request_id,
+            "stop_reason": self.stop_reason,
+            "usage": self.usage,
+            "error": self.error,
+            "attempts": self.attempts,
             "duration_ms": self.duration_ms,
-            "stdout": redact(cfg, self.stdout),
-            "stderr": self.stderr,
+            "prompt": f"<prompt.md sha256={self.prompt_sha256[:16]} chars={self.prompt_chars}>",
+            "raw_text": redact(cfg, self.raw_text),
         }
 
 
-def build_argv(cfg: Config, system_prompt: str) -> List[str]:
-    return [cfg.claude_bin, "-p", "--model", cfg.model, "--system-prompt", system_prompt, *CLAUDE_FLAGS]
+# One client per (key, base_url): it keeps connections open between dictations.
+# A replaced key file gets a new client on the next request.
+_client_lock = threading.Lock()
+_client_cache: dict = {}
 
 
-def _decode(data: Optional[bytes]) -> str:
-    return (data or b"").decode("utf-8", errors="replace")
-
-
-def _kill_group(proc: subprocess.Popen) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+def _client(anthropic, key: str, base_url: str):
+    # SDK 2.13.0 merges ANTHROPIC_CUSTOM_HEADERS over the auth header even with an explicit api_key.
+    # No other ANTHROPIC_* variable is read once api_key and base_url are passed.
+    os.environ.pop("ANTHROPIC_CUSTOM_HEADERS", None)
+    with _client_lock:
+        client = _client_cache.get((key, base_url))
+        if client is None:
+            # Only the current key is needed. The old client is not closed: another thread may be using it.
+            _client_cache.clear()
+            # Explicit api_key and base_url: stray ANTHROPIC_* variables or profiles must not change
+            # which key or endpoint is used. Retries are ours, so they fit in the time budget.
+            client = anthropic.Anthropic(api_key=key, base_url=base_url, max_retries=0)
+            _client_cache[(key, base_url)] = client
+        return client
 
 
 # Code spans (```fenced``` or `inline`) are kept as they are.
@@ -241,48 +303,71 @@ def space_em_dashes(text: str) -> str:
     return "".join(parts)
 
 
-def run_claude(cfg: Config, transcript: str) -> ClaudeResult:
-    """Run `claude -p` with prompt.md as system prompt and the transcript on stdin."""
+def call_api(cfg: Config, transcript: str) -> ApiResult:
+    """One Messages API call with prompt.md as system prompt; API errors become fallback outcomes."""
     start = time.monotonic()
     prompt = ""
+    attempts = 0
 
-    def finish(outcome: str, argv: List[str], text: str = "", exit_code: Optional[int] = None,
-               stdout: str = "", stderr: str = "") -> ClaudeResult:
-        return ClaudeResult(
-            outcome=outcome, text=text, argv=argv, exit_code=exit_code, stdout=stdout,
-            stderr=stderr[:STDERR_LIMIT], duration_ms=int((time.monotonic() - start) * 1000),
+    def finish(outcome: str, text: str = "", response=None, error: Optional[dict] = None,
+               request_id: Optional[str] = None, raw_text: str = "") -> ApiResult:
+        usage = None
+        if response is not None:
+            request_id = response._request_id
+            usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
+        return ApiResult(
+            outcome=outcome, text=text, model=cfg.model, request_id=request_id,
+            stop_reason=response.stop_reason if response is not None else None, usage=usage, error=error,
+            raw_text=raw_text, attempts=attempts, duration_ms=_ms(start),
             prompt_sha256=hashlib.sha256(prompt.encode("utf-8")).hexdigest(), prompt_chars=len(prompt))
 
     try:
         prompt = cfg.prompt_file.read_text(encoding="utf-8")  # re-read every time: edits apply live
     except (OSError, UnicodeDecodeError) as err:
-        return finish("prompt_unreadable", [], stderr=f"cannot read {cfg.prompt_file}: {err}")
-    argv = build_argv(cfg, prompt)
+        return finish("prompt_unreadable", error={"class": type(err).__name__, "status": None,
+                                                  "message": f"cannot read {cfg.prompt_file}: {err}"})
+    key = read_api_key(cfg.api_key_file)  # re-read every time: a replaced key applies live
+    if key is None:
+        return finish("no_key", error={"class": None, "status": None,
+                                       "message": f"no API key in {cfg.api_key_file}"})
+    if re.search(r"\s", key):
+        return finish("no_key", error={"class": None, "status": None,
+                                       "message": f"the key file {cfg.api_key_file} must hold one line with only the key"})
     try:
-        cfg.work_dir.mkdir(parents=True, exist_ok=True)
-        # Own process group, so a timeout can kill claude together with anything it started.
-        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                cwd=str(cfg.work_dir), env=claude_env(), start_new_session=True)
-    except OSError as err:
-        return finish("spawn_failed", argv, stderr=str(err))
-    try:
-        # Tags keep the model rewriting the dictation instead of replying to it (prompt.md refers to them).
-        stdin = f"<transcript>\n{transcript}\n</transcript>"
-        out, err = proc.communicate(stdin.encode("utf-8"), timeout=cfg.timeout)
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
+        import anthropic
+        client = _client(anthropic, key, cfg.api_base_url)
+    except Exception as err:
+        return finish("internal", error=error_info(err, key))
+    # Tags keep the model rewriting the dictation instead of replying to it (prompt.md refers to them).
+    messages = [{"role": "user", "content": f"<transcript>\n{transcript}\n</transcript>"}]
+    timeout = cfg.timeout
+    while True:
+        attempts += 1
         try:
-            out, err = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            out, err = b"", b""
-        return finish("timeout", argv, exit_code=proc.returncode, stdout=_decode(out), stderr=_decode(err))
-    stdout, stderr = _decode(out), _decode(err)
-    if proc.returncode != 0:
-        return finish("error", argv, exit_code=proc.returncode, stdout=stdout, stderr=stderr)
-    text = space_em_dashes(stdout.strip())
-    if not text:
-        return finish("empty_output", argv, exit_code=0, stdout=stdout, stderr=stderr)
-    return finish("ok", argv, text=text, exit_code=0, stdout=stdout, stderr=stderr)
+            response = client.messages.create(model=cfg.model, max_tokens=MAX_TOKENS, thinking=THINKING,
+                                              system=prompt, messages=messages, timeout=timeout)
+            break
+        except Exception as err:
+            outcome = error_outcome(err, cfg.model)
+            # retry-after is ignored on purpose: waiting 60 s would only delay the raw-text fallback.
+            remaining = cfg.timeout - (time.monotonic() - start)
+            if attempts == 1 and outcome in RETRYABLE and remaining >= MIN_RETRY_BUDGET:
+                time.sleep(RETRY_DELAY)
+                timeout = remaining - RETRY_DELAY
+                continue
+            return finish(outcome, error=error_info(err, key), request_id=getattr(err, "request_id", None))
+    try:
+        raw_text = "".join(block.text for block in response.content if block.type == "text")
+        if response.stop_reason == "refusal":
+            return finish("refusal", response=response, raw_text=raw_text)
+        if response.stop_reason == "max_tokens":  # paste the raw transcript, not half a rewrite
+            return finish("truncated", response=response, raw_text=raw_text)
+        text = space_em_dashes(raw_text.strip())
+        if not text:
+            return finish("empty_output", response=response, raw_text=raw_text)
+        return finish("ok", text=text, response=response, raw_text=raw_text)
+    except Exception as err:  # an unusable response must still fall back to the raw transcript
+        return finish("internal", error=error_info(err, key))
 
 
 # --- http ----------------------------------------------------------------------
@@ -403,8 +488,8 @@ def make_handler(cfg: Config, logger: logging.Logger):
                 if not transcript.strip():
                     outcome, content = "empty_input", ""
                 else:
-                    result = run_claude(cfg, transcript)
-                    fields["claude"] = result.log_fields(cfg)
+                    result = call_api(cfg, transcript)
+                    fields["api"] = result.log_fields(cfg)
                     if result.outcome == "ok":
                         outcome, content = "ok", result.text
                     else:  # never lose what the user said
@@ -436,14 +521,6 @@ def git_version() -> str:
         return "unknown"
 
 
-def claude_version(cfg: Config) -> str:
-    try:
-        out = subprocess.run([cfg.claude_bin, "--version"], capture_output=True, text=True, timeout=15)
-        return (out.stdout or out.stderr).strip() or f"exit code {out.returncode}"
-    except (OSError, subprocess.SubprocessError) as err:
-        return f"unavailable: {err}"
-
-
 def startup_fields(cfg: Config) -> dict:
     config = {key: str(value) for key, value in dataclasses.asdict(cfg).items()}
     config["log_file"] = str(cfg.log_file)
@@ -452,8 +529,9 @@ def startup_fields(cfg: Config) -> dict:
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "pid": os.getpid(),
-        "claude_version": claude_version(cfg),
-        "claude_flags": CLAUDE_FLAGS,
+        "anthropic_sdk_version": sdk_version(),
+        "model": cfg.model,
+        "key_file": {"path": str(cfg.api_key_file), "present": read_api_key(cfg.api_key_file) is not None},
         "config": config,
     }
 
@@ -487,7 +565,7 @@ def serve(cfg: Config) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Local OpenAI-compatible provider for Handy that runs dictation through `claude -p`.")
+        description="Local OpenAI-compatible provider for Handy that rewrites dictation with the Claude API.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--print-config", action="store_true",
                        help="print the effective configuration as shell assignments and exit")

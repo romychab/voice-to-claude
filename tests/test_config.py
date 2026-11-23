@@ -1,8 +1,6 @@
 import os
-import stat
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -15,12 +13,10 @@ class LoadConfigTest(unittest.TestCase):
         cfg = server.load_config({"HOME": "/home/u", "PATH": "/nonexistent"}, system="Linux")
         self.assertEqual(cfg.host, "127.0.0.1")
         self.assertEqual(cfg.port, 8787)
-        self.assertEqual(cfg.model, "haiku")
+        self.assertEqual(cfg.model, "claude-haiku-5-5")
         self.assertEqual(cfg.timeout, 30.0)
-        self.assertEqual(cfg.claude_bin, "claude")
         self.assertEqual(cfg.prompt_file, REPO / "prompt.md")
         self.assertEqual(cfg.state_dir, Path("/home/u/.local/state/voice-to-claude"))
-        self.assertEqual(cfg.work_dir, Path("/home/u/.local/state/voice-to-claude/work"))
         self.assertEqual(cfg.log_file, Path("/home/u/.local/state/voice-to-claude/server.log"))
         self.assertEqual(cfg.log_level, "debug")
 
@@ -32,28 +28,38 @@ class LoadConfigTest(unittest.TestCase):
     def test_macos_defaults(self):
         cfg = server.load_config({"HOME": "/Users/u"}, system="Darwin")
         self.assertEqual(cfg.state_dir, Path("/Users/u/Library/Application Support/voice-to-claude"))
-        self.assertEqual(cfg.work_dir, Path("/Users/u/Library/Application Support/voice-to-claude/work"))
         self.assertEqual(cfg.log_file, Path("/Users/u/Library/Logs/voice-to-claude/server.log"))
 
     def test_overrides(self):
         cfg = server.load_config({
-            "HOME": "/home/u", "VTC_PORT": "9000", "VTC_MODEL": "sonnet", "VTC_TIMEOUT": "12.5",
-            "VTC_CLAUDE_BIN": "/opt/claude", "VTC_PROMPT_FILE": "/p.md", "VTC_WORKDIR": "/w",
+            "HOME": "/home/u", "VTC_PORT": "9000", "VTC_MODEL": "claude-sonnet-5-5", "VTC_TIMEOUT": "12.5",
+            "VTC_PROMPT_FILE": "/p.md",
             "VTC_LOG_DIR": "/logs", "VTC_LOG_LEVEL": "INFO",
         }, system="Linux")
-        self.assertEqual((cfg.port, cfg.model, cfg.timeout, cfg.claude_bin), (9000, "sonnet", 12.5, "/opt/claude"))
-        self.assertEqual((cfg.prompt_file, cfg.work_dir, cfg.log_file), (Path("/p.md"), Path("/w"), Path("/logs/server.log")))
+        self.assertEqual((cfg.port, cfg.model, cfg.timeout), (9000, "claude-sonnet-5-5", 12.5))
+        self.assertEqual((cfg.prompt_file, cfg.log_file), (Path("/p.md"), Path("/logs/server.log")))
         self.assertEqual(cfg.log_level, "info")
 
-    def test_claude_is_found_on_path_without_resolving_symlinks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "real-claude"
-            target.write_text("#!/bin/sh\n")
-            target.chmod(target.stat().st_mode | stat.S_IEXEC)
-            link = Path(tmp) / "claude"
-            link.symlink_to(target)
-            cfg = server.load_config({"HOME": "/home/u", "PATH": tmp}, system="Linux")
-            self.assertEqual(cfg.claude_bin, str(link))
+    def test_api_defaults_linux(self):
+        cfg = server.load_config({"HOME": "/home/u"}, system="Linux")
+        self.assertEqual(cfg.model, "claude-haiku-5-5")
+        self.assertEqual(cfg.api_key_file, Path("/home/u/.local/state/voice-to-claude/api-key"))
+        self.assertEqual(cfg.venv_dir, Path("/home/u/.local/state/voice-to-claude/venv"))
+        self.assertEqual(cfg.api_base_url, "https://api.anthropic.com")
+
+    def test_api_defaults_macos(self):
+        cfg = server.load_config({"HOME": "/Users/u"}, system="Darwin")
+        self.assertEqual(cfg.api_key_file, Path("/Users/u/Library/Application Support/voice-to-claude/api-key"))
+
+    def test_api_overrides(self):
+        cfg = server.load_config({"HOME": "/h", "VTC_API_KEY_FILE": "/k", "VTC_API_BASE_URL": "http://127.0.0.1:1",
+                                  "VTC_VENV": "/v"}, system="Linux")
+        self.assertEqual((cfg.api_key_file, cfg.api_base_url, cfg.venv_dir), (Path("/k"), "http://127.0.0.1:1", Path("/v")))
+
+    def test_config_values_names(self):
+        names = [n for n, _ in server.config_values(server.load_config({"HOME": "/h"}, system="Linux"))]
+        self.assertIn("VTC_API_KEY_FILE", names); self.assertIn("VTC_VENV", names)
+        self.assertNotIn("VTC_CLAUDE_BIN", names); self.assertNotIn("VTC_WORKDIR", names)
 
     def test_invalid_values_are_rejected(self):
         for bad in ({"VTC_PORT": "abc"}, {"VTC_PORT": "0"}, {"VTC_PORT": "70000"},

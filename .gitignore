@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 voice-to-claude-diagnostics-*.txt
 .superpowers/
+.venv/

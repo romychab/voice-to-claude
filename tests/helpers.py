@@ -1,4 +1,4 @@
-"""Shared test helpers. Tests never call the real claude: VTC_CLAUDE_BIN points at tests/fake_claude."""
+"""Shared test helpers. Tests never call the real API: VTC_API_BASE_URL points at tests/fake_api.py."""
 from __future__ import annotations
 
 import json
@@ -15,36 +15,33 @@ from typing import Optional, Tuple
 import server
 
 REPO = Path(server.__file__).resolve().parent
-FAKE_CLAUDE = REPO / "tests" / "fake_claude"
 PROMPT_TEXT = "TEST PROMPT: rewrite the dictation in English."
+TEST_KEY = "sk-test-key"
+NO_API = "http://127.0.0.1:9"  # nothing listens there
 
 
-def fake_env(tmp: Path, **overrides) -> dict:
-    """Environment for a server/client under test, rooted in a temp dir."""
+def fake_env(tmp: Path, api_url: str = NO_API, key: Optional[str] = TEST_KEY, **overrides) -> dict:
+    """Environment for a server/client under test, rooted in a temp dir; key=None leaves no key file."""
     prompt = tmp / "prompt.md"
     if not prompt.exists():
         prompt.write_text(PROMPT_TEXT, encoding="utf-8")
+    key_file = tmp / "api-key"
+    if key is not None:
+        key_file.write_text(key, encoding="utf-8")
     env = {
         "HOME": str(tmp),
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "VTC_CLAUDE_BIN": str(FAKE_CLAUDE),
         "VTC_PROMPT_FILE": str(prompt),
         "VTC_LOG_DIR": str(tmp / "logs"),
-        "VTC_WORKDIR": str(tmp / "work"),
-        "FAKE_CLAUDE_RECORD": str(tmp / "fake_record.json"),
+        "VTC_API_KEY_FILE": str(key_file),
+        "VTC_API_BASE_URL": api_url,
     }
-    env.update({key: str(value) for key, value in overrides.items()})
+    env.update({name: str(value) for name, value in overrides.items()})
     return env
 
 
-def make_config(tmp: Path, **overrides) -> server.Config:
-    return server.load_config(fake_env(tmp, **overrides))
-
-
-def read_record(tmp: Path) -> Optional[dict]:
-    """What the fake claude saw on its last run, or None if it never ran."""
-    path = tmp / "fake_record.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+def make_config(tmp: Path, api_url: str = NO_API, **overrides) -> server.Config:
+    return server.load_config(fake_env(tmp, api_url=api_url, **overrides))
 
 
 def read_log(tmp: Path) -> list:
@@ -79,11 +76,11 @@ def chat(text) -> dict:
 
 
 class RunningServer:
-    """Runs server.py in a subprocess on a free port, using the fake claude."""
+    """Runs server.py in a subprocess on a free port; api is the FakeApi it talks to (default: nothing listens)."""
 
-    def __init__(self, tmp: Path, **overrides):
+    def __init__(self, tmp: Path, api=None, **overrides):
         self.port = free_port()
-        self.env = fake_env(tmp, VTC_PORT=self.port, **overrides)
+        self.env = fake_env(tmp, api_url=api.url if api else NO_API, VTC_PORT=self.port, **overrides)
         self.url = f"http://127.0.0.1:{self.port}"
         self.proc = None
 

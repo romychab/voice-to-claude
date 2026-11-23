@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 
 import server
-from helpers import make_config, read_log
+from fake_api import FakeApi
+from helpers import RunningServer, TEST_KEY, chat, http, make_config, read_log
 
 
 class LoggingTest(unittest.TestCase):
@@ -54,6 +55,26 @@ class LoggingTest(unittest.TestCase):
             server.log_event(logger, "http", i=i, pad="x" * 50)
         names = sorted(p.name for p in (self.tmp / "logs").iterdir())
         self.assertEqual(names, ["server.log", "server.log.1", "server.log.2", "server.log.3"])
+
+    def test_startup_event_fields(self):
+        with RunningServer(self.tmp):
+            pass
+        startup = next(e for e in read_log(self.tmp) if e["event"] == "startup")
+        self.assertEqual(startup["anthropic_sdk_version"], "2.13.0")
+        self.assertEqual(startup["model"], "claude-haiku-5-5")
+        self.assertEqual(startup["key_file"], {"path": str(self.tmp / "api-key"), "present": True})
+        self.assertNotIn("claude_version", startup)
+        self.assertNotIn("claude_flags", startup)
+
+    def test_log_never_contains_key(self):
+        with FakeApi() as fake, RunningServer(self.tmp, api=fake) as srv:
+            http(srv.url + "/v1/chat/completions", chat("привіт"))
+            fake.mode = "auth"
+            http(srv.url + "/v1/chat/completions", chat("ще раз"))
+        text = (self.tmp / "logs" / "server.log").read_text(encoding="utf-8")
+        self.assertIn('"outcome": "ok"', text)
+        self.assertIn("fallback_auth", text)
+        self.assertNotIn(TEST_KEY, text)
 
     def test_redact_depends_on_log_level(self):
         debug_cfg = make_config(self.tmp)

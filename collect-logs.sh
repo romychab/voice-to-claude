@@ -53,7 +53,15 @@ show_file() {
 
   section "tools"
   run "$PY" --version
-  run "$VTC_CLAUDE_BIN" --version
+  run "$PY" -c 'import anthropic; print("anthropic", anthropic.__version__)'
+  echo "environment ok: $VTC_VENV_OK"
+  # Only whether the key file exists and its mode: never its contents.
+  if [ -s "$VTC_API_KEY_FILE" ]; then
+    mode="$(stat -c %a "$VTC_API_KEY_FILE" 2>/dev/null || stat -f %Lp "$VTC_API_KEY_FILE" 2>/dev/null)"
+    echo "key file: present, mode ${mode:-unknown}"
+  else
+    echo "key file: missing"
+  fi
 
   section "configuration"
   "$PY" "$VTC_REPO/server.py" --print-config
