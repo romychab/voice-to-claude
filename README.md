@@ -29,11 +29,11 @@ No root/sudo needed to run it: everything is installed for your user only.
 
 ## 1. Install the service
 
-Put this folder on each machine (for example `~/IdeaProjects/voice-to-claude`; clone it
-from wherever you keep the repo, or copy it), then:
+Clone the repo on each machine where you dictate, then run the installer from it:
 
 ```bash
-cd ~/IdeaProjects/voice-to-claude
+git clone https://github.com/romychab/voice-to-claude.git
+cd voice-to-claude
 ./install.sh
 ```
 
@@ -127,7 +127,7 @@ If the **raw Ukrainian** appears instead, the service fell back on purpose
   API call's result (`api`: model, request ID, stop reason, token usage, duration, error; the
   prompt as a hash; never the key), the timing, the outcome (`ok`, `empty_input`, `bad_request`, `fallback_<reason>`) and what was pasted.
   Its `request_id` matches the response Handy received.
-- **Something wrong?** Run `./collect-logs.sh` and send the file it writes. It contains
+- **Something wrong?** Run `./collect-logs.sh` and attach the file it writes to a [GitHub issue](https://github.com/romychab/voice-to-claude/issues). It contains
   what you dictated, so look through it first.
 
 ## Troubleshooting
@@ -142,7 +142,7 @@ If the **raw Ukrainian** appears instead, the service fell back on purpose
 | `fallback_bad_model` | The model name is wrong or the model rejects the request settings. Set `VTC_MODEL` back to `claude-haiku-5-5`: `VTC_MODEL=claude-haiku-5-5 ./install.sh`. |
 | `fallback_refusal` | The model declined to answer. The raw text was pasted. |
 | `fallback_truncated` | A very long dictation did not fit in one reply. Split it into shorter ones. |
-| `fallback_internal` | An unexpected error in the service. Run `./collect-logs.sh` and send the file. |
+| `fallback_internal` | An unexpected error in the service. Run `./collect-logs.sh` and attach the file to a GitHub issue. |
 | `fallback_timeout` | A slow response. Raise the limit: `VTC_TIMEOUT=45 ./install.sh`. |
 | Plain Ukrainian although the service works | You used the Transcribe Shortcut instead of the Post-Processing Hotkey. Check step 2.5. |
 | Slow | A dictation normally takes about 1 s (one short Haiku reply). Much slower means the API or your network is slow; check `api.duration_ms` and `usage.output_tokens` in the log (hundreds of tokens for a short text would mean thinking is on). |
@@ -163,4 +163,6 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 tests/docker/run.sh                        # install/uninstall/status/collect-logs in Ubuntu + systemd (Docker)
 ```
 
-The design spec and implementation plan are in [`docs/superpowers/`](docs/superpowers/).
+## License
+
+[Apache License 2.0](LICENSE)
